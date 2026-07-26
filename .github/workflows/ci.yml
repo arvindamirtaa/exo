@@ -66,3 +66,40 @@ jobs:
 
       - name: Run Rust tests
         run: cargo test --workspace --all-targets
+
+  groundhog-integration-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Groundhog 0.1.1
+        env:
+          GROUNDHOG_VERSION: 0.1.1
+          GROUNDHOG_ARCHIVE_SHA256: 4f1fcaee1da04d2e665d46c3e898095d2527d48fa015b76f47fe18c92763ed59
+        run: |
+          archive="groundhog-${GROUNDHOG_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          install_dir="${RUNNER_TEMP}/groundhog-v${GROUNDHOG_VERSION}"
+          curl --fail --location --retry 3 \
+            --output "${RUNNER_TEMP}/${archive}" \
+            "https://github.com/GroundSystems/groundhog-releases/releases/download/v${GROUNDHOG_VERSION}/${archive}"
+          echo "${GROUNDHOG_ARCHIVE_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum --check -
+          mkdir -p "${install_dir}"
+          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${install_dir}"
+          chmod +x "${install_dir}/groundhog"
+          "${install_dir}/groundhog" --version
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+
+      - name: Cache Rust dependencies and build output
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+        with:
+          shared-key: groundhog-integration
+
+      - name: Run Groundhog integration tests
+        env:
+          GROUNDHOG_BIN: ${{ runner.temp }}/groundhog-v0.1.1/groundhog
+        run: cargo test --package exoharness --features basic-backend,contract-tests --test groundhog_client --test groundhog_store -- --ignored

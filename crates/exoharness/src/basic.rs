@@ -4,7 +4,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow, bail, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -333,6 +333,32 @@ pub struct BasicExoHarnessConfig {
     pub sandbox_default: SandboxProvider,
     /// Supported providers; anything not listed is rejected.
     pub sandbox_backends: Vec<SandboxBackendRegistration>,
+    /// When set, conversation events are stored in a Groundhog event-history
+    /// engine instead of per-event JSON files. Records, bindings, secrets,
+    /// artifacts, and sandbox state stay in local storage.
+    pub groundhog: Option<GroundhogStoreConfig>,
+}
+
+/// Connection settings for a Groundhog-backed conversation event store.
+#[derive(Debug, Clone)]
+pub struct GroundhogStoreConfig {
+    /// Unix socket of a running `groundhog serve`. Platform limits cap socket
+    /// paths at ~104 bytes; keep this short.
+    pub socket: PathBuf,
+    /// Groundhog `source` this harness writes under. Must match
+    /// `[a-z0-9_][a-z0-9_.-]*` (no slashes, no uppercase) and be at most 128
+    /// bytes. When `kernel_config` is set, the configured source must be at
+    /// most 62 bytes so the kernel identity suffix fits.
+    pub source: String,
+    /// When set, the harness identity is bound to this file's content: the
+    /// effective source becomes `<source>.k<full SHA-256 hex digest>`. A
+    /// changed file names a different source, so a new kernel cannot append to
+    /// its predecessor's log. On first use after a change, the store retires
+    /// the predecessor source (its log stays readable forever) and commits a
+    /// successor lineage marker that the engine validates against the
+    /// predecessor's exact final frontier. Reads walk the recorded lineage
+    /// chain, so conversation history spans retired identities.
+    pub kernel_config: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -342,6 +368,7 @@ pub struct BasicExoHarness {
 
 struct BasicExoHarnessInner {
     storage: BasicObjectStore,
+    event_store: ConversationEventStore,
     write_lock: AsyncMutex<()>,
     subscribers: Mutex<HashMap<ConversationId, Vec<mpsc::UnboundedSender<Result<Event>>>>>,
     sandbox_registry: HashMap<SandboxProvider, SandboxBackendRegistration>,
@@ -798,6 +825,7 @@ impl BasicExoHarness {
             secret_backend,
             sandbox_default,
             sandbox_backends,
+            groundhog,
         } = config;
 
         let mut registry = HashMap::new();
@@ -819,9 +847,16 @@ impl BasicExoHarness {
         let storage = BasicObjectStore::local_filesystem(&root).await?;
         let secret_cipher =
             build_secret_cipher(secret_backend, root.to_string_lossy().to_string())?;
+        let event_store = match &groundhog {
+            Some(config) => {
+                ConversationEventStore::Groundhog(Box::new(GroundhogEventStore::new(config)))
+            }
+            None => ConversationEventStore::LocalFiles,
+        };
         Ok(Self {
             inner: Arc::new(BasicExoHarnessInner {
                 storage,
+                event_store,
                 write_lock: AsyncMutex::new(()),
                 subscribers: Mutex::new(HashMap::new()),
                 sandbox_registry: registry,
@@ -1895,7 +1930,22 @@ impl<'a> BasicScopedSandboxHandle<'a> {
         let Some(name) = &request.name else {
             return Ok(None);
         };
-        let mut events = load_events(&self.harness.inner.storage, &self.owner_dir.join("events"))
+        let conversation_id = match &self.event_sink {
+            BasicSandboxEventSink::None => return Ok(None),
+            BasicSandboxEventSink::Conversation { conversation_id } => *conversation_id,
+            BasicSandboxEventSink::Turn {
+                conversation_id, ..
+            } => *conversation_id,
+        };
+        let mut events = self
+            .harness
+            .inner
+            .event_store
+            .load_all(
+                &self.harness.inner.storage,
+                &self.owner_dir,
+                conversation_id,
+            )
             .await?
             .into_iter()
             .filter(|event| event.data.kind() == EventKind::SANDBOX_CREATED)
@@ -2122,7 +2172,7 @@ impl ConversationHandle for BasicConversationHandle {
     }
 
     async fn turn_handle(&self, record: TurnRecord) -> Result<Arc<dyn TurnHandle>> {
-        let events = load_events(&self.harness.inner.storage, &self.events_dir()).await?;
+        let events = self.load_conversation_events().await?;
         let mut latest_event_id = None;
         let mut finished = false;
         for event in events
@@ -2153,7 +2203,7 @@ impl ConversationHandle for BasicConversationHandle {
     }
 
     async fn get_events(&self, query: Option<EventQuery>) -> Result<GetEventsResult> {
-        let mut events = load_events(&self.harness.inner.storage, &self.events_dir()).await?;
+        let mut events = self.load_conversation_events().await?;
         if let Some(query) = query {
             if let Some(session_id) = query.session_id {
                 events.retain(|event| event.session_id == Some(session_id));
@@ -2186,35 +2236,50 @@ impl ConversationHandle for BasicConversationHandle {
     }
 
     async fn watch_events(&self, after_exclusive: Bound<EventId>) -> Result<EventStream> {
-        let _guard = self.harness.inner.write_lock.lock().await;
-        let existing = match after_exclusive {
-            Bound::Unbounded => Vec::new(),
-            _ => {
-                let events = load_events(&self.harness.inner.storage, &self.events_dir()).await?;
-                events
-                    .into_iter()
-                    .filter(|event| matches_bound(event.id, &after_exclusive))
-                    .collect::<Vec<_>>()
+        match &self.harness.inner.event_store {
+            ConversationEventStore::Groundhog(store) => {
+                store.watch(self.record.id, after_exclusive).await
             }
-        };
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.harness
-            .inner
-            .subscribers
-            .lock()
-            .expect("subscribers poisoned")
-            .entry(self.record.id)
-            .or_default()
-            .push(tx);
-        let existing_stream: BoxStream<'static, Result<Event>> =
-            stream::iter(existing.into_iter().map(Ok)).boxed();
-        let live_stream = UnboundedReceiverStream::new(rx);
-        Ok(Box::pin(existing_stream.chain(live_stream)))
+            ConversationEventStore::LocalFiles => {
+                let _guard = self.harness.inner.write_lock.lock().await;
+                let existing = match after_exclusive {
+                    Bound::Unbounded => Vec::new(),
+                    _ => {
+                        let events = self.load_conversation_events().await?;
+                        events
+                            .into_iter()
+                            .filter(|event| matches_bound(event.id, &after_exclusive))
+                            .collect::<Vec<_>>()
+                    }
+                };
+                let (tx, rx) = mpsc::unbounded_channel();
+                self.harness
+                    .inner
+                    .subscribers
+                    .lock()
+                    .expect("subscribers poisoned")
+                    .entry(self.record.id)
+                    .or_default()
+                    .push(tx);
+                let existing_stream: BoxStream<'static, Result<Event>> =
+                    stream::iter(existing.into_iter().map(Ok)).boxed();
+                let live_stream = UnboundedReceiverStream::new(rx);
+                Ok(Box::pin(existing_stream.chain(live_stream)))
+            }
+        }
     }
 
     async fn get_event(&self, id: EventId) -> Result<Option<Event>> {
-        let path = self.events_dir().join(format!("{id}.json"));
-        self.harness.inner.storage.get_json_if_exists(&path).await
+        self.harness
+            .inner
+            .event_store
+            .get(
+                &self.harness.inner.storage,
+                &self.conversation_dir(),
+                self.record.id,
+                id,
+            )
+            .await
     }
 
     async fn add_events(&self, request: AddEventsRequest) -> Result<AddEventsResult> {
@@ -2249,7 +2314,7 @@ impl ConversationHandle for BasicConversationHandle {
             }
             None => derive_unique_slug("fork", &existing),
         };
-        let mut events = load_events(&self.harness.inner.storage, &self.events_dir()).await?;
+        let mut events = self.load_conversation_events().await?;
         if let Some(limit) = request.up_to_inclusive {
             events.retain(|event| event.id <= limit);
         }
@@ -2281,24 +2346,25 @@ impl ConversationHandle for BasicConversationHandle {
             .copy_prefix(self.sandboxes_dir(), conversation_dir.join("sandboxes"))
             .await?;
 
-        let mut latest_event_id = None;
+        let mut copied = Vec::with_capacity(events.len());
         for mut event in events {
             let new_event_id = Uuid7::now();
             event.id = new_event_id;
             event.conversation_id = record.id;
             event.created_at = new_event_id.timestamp().expect("uuid7 timestamp");
-            latest_event_id = Some(new_event_id);
-            self.harness
-                .inner
-                .storage
-                .put_json(
-                    conversation_dir
-                        .join("events")
-                        .join(format!("{}.json", event.id)),
-                    &event,
-                )
-                .await?;
+            copied.push(event);
         }
+        let latest_event_id = copied.last().map(|event| event.id);
+        self.harness
+            .inner
+            .event_store
+            .append(
+                &self.harness.inner.storage,
+                &conversation_dir,
+                record.id,
+                &copied,
+            )
+            .await?;
 
         let mut fork_record = record.clone();
         fork_record.latest_event_id = latest_event_id;
@@ -2529,10 +2595,6 @@ impl BasicConversationHandle {
             .join(self.record.id.to_string())
     }
 
-    fn events_dir(&self) -> PathBuf {
-        self.conversation_dir().join("events")
-    }
-
     fn bindings_dir(&self) -> PathBuf {
         self.conversation_dir().join("bindings")
     }
@@ -2554,6 +2616,18 @@ impl BasicConversationHandle {
             .inner
             .storage
             .get_json(self.conversation_dir().join("record.json"))
+            .await
+    }
+
+    async fn load_conversation_events(&self) -> Result<Vec<Event>> {
+        self.harness
+            .inner
+            .event_store
+            .load_all(
+                &self.harness.inner.storage,
+                &self.conversation_dir(),
+                self.record.id,
+            )
             .await
     }
 
@@ -2939,10 +3013,13 @@ async fn load_sandbox_provider_state(
     provider: SandboxProvider,
     state_key: &str,
 ) -> Result<Option<Value>> {
-    let SandboxOwner::Conversation(_) = owner else {
+    let SandboxOwner::Conversation(conversation_id) = owner else {
         return Ok(None);
     };
-    let mut events = load_events(&harness.inner.storage, &owner_dir.join("events"))
+    let mut events = harness
+        .inner
+        .event_store
+        .load_all(&harness.inner.storage, owner_dir, conversation_id)
         .await?
         .into_iter()
         .filter(|event| event.data.kind() == EventKind::custom(SANDBOX_PROVIDER_STATE_EVENT))
@@ -3742,32 +3819,27 @@ async fn append_events_to_conversation(
             turn_id,
         )?;
     }
-    let mut event_ids = Vec::new();
-    let mut latest_event_id = None;
+    let mut events = Vec::with_capacity(data.len());
     for data in data {
         let id = Uuid7::now();
-        let event = Event {
+        events.push(Event {
             id,
             conversation_id,
             session_id,
             turn_id,
             created_at: id.timestamp().expect("uuid7 timestamp"),
             data,
-        };
-        inner
-            .storage
-            .put_json(
-                conversation_dir
-                    .join("events")
-                    .join(format!("{}.json", event.id)),
-                &event,
-            )
-            .await?;
-        notify_subscribers(inner, conversation_id, event.clone());
-        latest_event_id = Some(event.id);
-        event_ids.push(event.id);
+        });
     }
-    let latest_event_id = latest_event_id.expect("at least one event");
+    inner
+        .event_store
+        .append(&inner.storage, conversation_dir, conversation_id, &events)
+        .await?;
+    let event_ids = events.iter().map(|event| event.id).collect::<Vec<_>>();
+    let latest_event_id = *event_ids.last().expect("at least one event");
+    for event in events {
+        notify_subscribers(inner, conversation_id, event);
+    }
     record.latest_event_id = Some(latest_event_id);
     Ok(AddEventsResult {
         event_ids,
@@ -3857,6 +3929,542 @@ async fn load_events(storage: &BasicObjectStore, events_dir: &Path) -> Result<Ve
         .await?;
     events.sort_by_key(|event| event.id);
     Ok(events)
+}
+
+/// Where a conversation's canonical events live. `LocalFiles` is the original
+/// layout: one JSON file per event under `<conversation>/events/`. `Groundhog`
+/// stores events in an external append-only event-history engine; nothing is
+/// written under `<conversation>/events/` in that mode. All event reads and
+/// writes in this backend go through these three primitives.
+enum ConversationEventStore {
+    LocalFiles,
+    Groundhog(Box<GroundhogEventStore>),
+}
+
+impl ConversationEventStore {
+    async fn append(
+        &self,
+        storage: &BasicObjectStore,
+        conversation_dir: &Path,
+        conversation_id: ConversationId,
+        events: &[Event],
+    ) -> Result<()> {
+        match self {
+            Self::LocalFiles => {
+                for event in events {
+                    storage
+                        .put_json(
+                            conversation_dir
+                                .join("events")
+                                .join(format!("{}.json", event.id)),
+                            event,
+                        )
+                        .await?;
+                }
+                Ok(())
+            }
+            Self::Groundhog(store) => store.append(conversation_id, events).await,
+        }
+    }
+
+    async fn load_all(
+        &self,
+        storage: &BasicObjectStore,
+        conversation_dir: &Path,
+        conversation_id: ConversationId,
+    ) -> Result<Vec<Event>> {
+        match self {
+            Self::LocalFiles => load_events(storage, &conversation_dir.join("events")).await,
+            Self::Groundhog(store) => store.load_all(conversation_id).await,
+        }
+    }
+
+    async fn get(
+        &self,
+        storage: &BasicObjectStore,
+        conversation_dir: &Path,
+        conversation_id: ConversationId,
+        id: EventId,
+    ) -> Result<Option<Event>> {
+        match self {
+            Self::LocalFiles => {
+                storage
+                    .get_json_if_exists(&conversation_dir.join("events").join(format!("{id}.json")))
+                    .await
+            }
+            Self::Groundhog(store) => store.get(conversation_id, id).await,
+        }
+    }
+}
+
+/// Events in one ingest batch. Bounds request size so forking a long
+/// conversation cannot exceed the engine's request-size limits.
+const GROUNDHOG_APPEND_CHUNK: usize = 500;
+
+/// Maximum UTF-8 byte length accepted for a Groundhog source name.
+const GROUNDHOG_SOURCE_MAX_BYTES: usize = 128;
+
+/// Lowercase hexadecimal characters in a SHA-256 digest.
+const KERNEL_HASH_SUFFIX_BYTES: usize = 64;
+
+/// Conversation events stored in a Groundhog engine: one Groundhog `stream`
+/// per conversation under a single harness-wide `source`. The full exo
+/// [`Event`] is the payload, the exo event id is the `record_key`, and the
+/// event kind is the Groundhog `kind`, so replay filters work server-side.
+///
+/// Every append carries a stream-frontier precondition. Frontiers are seeded
+/// once per process from `/v1/streams`, then advanced from ingest receipts;
+/// a frontier conflict means another writer appended to this conversation's
+/// stream, and resyncs the cached frontier from the conflict response before
+/// failing the append.
+struct GroundhogEventStore {
+    client: crate::groundhog::GroundhogClient,
+    configured_source: String,
+    kernel_config: Option<PathBuf>,
+    identity: AsyncMutex<GroundhogIdentity>,
+}
+
+enum GroundhogIdentity {
+    Unresolved,
+    Resolved(ResolvedIdentity),
+}
+
+/// The store's durable identity, established once per process on first use.
+struct ResolvedIdentity {
+    /// The source every append targets: the configured source, suffixed with
+    /// the kernel hash when the identity is kernel-bound.
+    source: String,
+    /// Sources reads traverse: recorded predecessors oldest-first, then
+    /// `source`. Length 1 unless the identity is kernel-bound and has lineage.
+    read_sources: Vec<String>,
+    /// Cached stream frontiers of `source`; absence means the stream does not
+    /// exist yet, which the append precondition encodes as an explicit null.
+    frontiers: HashMap<ConversationId, String>,
+}
+
+impl GroundhogEventStore {
+    fn new(config: &GroundhogStoreConfig) -> Self {
+        Self {
+            client: crate::groundhog::GroundhogClient::new(&config.socket),
+            configured_source: config.source.clone(),
+            kernel_config: config.kernel_config.clone(),
+            identity: AsyncMutex::new(GroundhogIdentity::Unresolved),
+        }
+    }
+
+    async fn resolved<'a>(
+        &self,
+        identity: &'a mut GroundhogIdentity,
+    ) -> Result<&'a mut ResolvedIdentity> {
+        if let GroundhogIdentity::Unresolved = identity {
+            *identity = GroundhogIdentity::Resolved(self.resolve().await?);
+        }
+        match identity {
+            GroundhogIdentity::Resolved(resolved) => Ok(resolved),
+            GroundhogIdentity::Unresolved => unreachable!("resolved above"),
+        }
+    }
+
+    /// Establish the effective source, adopt lineage from a predecessor
+    /// kernel when one exists, and seed the frontier cache.
+    async fn resolve(&self) -> Result<ResolvedIdentity> {
+        let source = match &self.kernel_config {
+            None => self.configured_source.clone(),
+            Some(path) => {
+                let bytes = tokio::fs::read(path)
+                    .await
+                    .with_context(|| format!("reading kernel config {}", path.display()))?;
+                kernel_bound_source(&self.configured_source, &bytes)?
+            }
+        };
+        // Kernel-bound identities enumerate every source so sibling
+        // identities are visible; unbound ones only need their own streams.
+        let rows = match &self.kernel_config {
+            Some(_) => self.client.streams(None).await?,
+            None => self.client.streams(Some(&source)).await?,
+        };
+        if self.kernel_config.is_some() {
+            self.adopt_lineage(&source, &rows).await?;
+        }
+        let mut frontiers = HashMap::new();
+        for info in rows.iter().filter(|info| info.source == source) {
+            if info.stream == crate::groundhog::LINEAGE_STREAM {
+                continue;
+            }
+            let conversation_id = info.stream.parse::<Uuid7>().with_context(|| {
+                format!("non-uuid stream {} under source {source}", info.stream)
+            })?;
+            frontiers.insert(conversation_id, info.frontier_event_id.clone());
+        }
+        let read_sources = self.lineage_chain(&source).await?;
+        Ok(ResolvedIdentity {
+            source,
+            read_sources,
+            frontiers,
+        })
+    }
+
+    /// When another kernel's identity exists under the configured source
+    /// prefix, retire it and commit the succession marker as this source's
+    /// first event. Idempotent across crashes: retirement repeats return the
+    /// original receipt, the marker batch is content-bound, and a sibling
+    /// already claimed by a recorded marker is never claimed again.
+    async fn adopt_lineage(
+        &self,
+        source: &str,
+        rows: &[crate::groundhog::StreamInfo],
+    ) -> Result<()> {
+        let prefix = format!("{}.k", self.configured_source);
+        let mut siblings: Vec<&str> = rows
+            .iter()
+            .map(|row| row.source.as_str())
+            .filter(|candidate| {
+                *candidate != source && candidate.strip_prefix(&prefix).is_some_and(is_kernel_hash)
+            })
+            .collect();
+        siblings.sort_unstable();
+        siblings.dedup();
+        if siblings.is_empty() {
+            return Ok(());
+        }
+        // A sibling is claimed when any recorded marker names it; retired
+        // when the engine's lifecycle stream records its retirement.
+        let mut claimed = std::collections::HashSet::new();
+        for row in rows {
+            if row.stream != crate::groundhog::LINEAGE_STREAM {
+                continue;
+            }
+            for envelope in self
+                .client
+                .replay_all(&crate::groundhog::ReplayQuery {
+                    source: Some(row.source.clone()),
+                    stream: Some(crate::groundhog::LINEAGE_STREAM.to_owned()),
+                    kind: Some(crate::groundhog::LINEAGE_KIND.to_owned()),
+                    ..Default::default()
+                })
+                .await?
+            {
+                let marker: crate::groundhog::LineageMarker =
+                    serde_json::from_value(envelope.payload).with_context(|| {
+                        format!("undecodable lineage marker under {}", row.source)
+                    })?;
+                claimed.insert(marker.predecessor_source);
+            }
+        }
+        let unclaimed: Vec<&str> = siblings
+            .iter()
+            .copied()
+            .filter(|sibling| !claimed.contains(*sibling))
+            .collect();
+        let ours_exists = rows.iter().any(|row| row.source == source);
+        match (unclaimed.as_slice(), ours_exists) {
+            // Every sibling identity is already part of a recorded lineage.
+            ([], _) => Ok(()),
+            ([predecessor], false) => {
+                let receipt = self.client.retire_source(predecessor).await?;
+                let marker = crate::groundhog::LineageMarker {
+                    v: 1,
+                    predecessor_source: (*predecessor).to_owned(),
+                    predecessor_final_frontier: receipt.final_frontier,
+                };
+                let batch = crate::groundhog::IngestBatch {
+                    batch_id: format!("lineage-{predecessor}"),
+                    source: source.to_owned(),
+                    events: vec![crate::groundhog::IngestEvent {
+                        stream: crate::groundhog::LINEAGE_STREAM.to_owned(),
+                        record_key: (*predecessor).to_owned(),
+                        kind: crate::groundhog::LINEAGE_KIND.to_owned(),
+                        occurred_at: None,
+                        payload: serde_json::to_value(&marker)?,
+                    }],
+                    stream_precondition: Some(crate::groundhog::StreamPrecondition {
+                        stream: crate::groundhog::LINEAGE_STREAM.to_owned(),
+                        expected_frontier: None,
+                    }),
+                };
+                self.client.append(batch).await?;
+                Ok(())
+            }
+            ([predecessor], true) => bail!(
+                "kernel identity {source} already has history, but sibling \
+                 identity {predecessor} is not part of any recorded lineage; \
+                 refusing to guess which log this kernel succeeds"
+            ),
+            (many, _) => bail!(
+                "multiple unclaimed kernel identities under {prefix}*: {many:?}; \
+                 refusing to guess lineage"
+            ),
+        }
+    }
+
+    /// The read chain: walk `source_succeeded` markers back from `source`.
+    /// Every source records at most one marker (the engine enforces
+    /// first-event placement), so the chain is a simple path.
+    async fn lineage_chain(&self, source: &str) -> Result<Vec<String>> {
+        let mut chain = vec![source.to_owned()];
+        let mut current = source.to_owned();
+        loop {
+            let markers = self
+                .client
+                .replay_all(&crate::groundhog::ReplayQuery {
+                    source: Some(current.clone()),
+                    stream: Some(crate::groundhog::LINEAGE_STREAM.to_owned()),
+                    kind: Some(crate::groundhog::LINEAGE_KIND.to_owned()),
+                    ..Default::default()
+                })
+                .await?;
+            let Some(envelope) = markers.into_iter().next() else {
+                break;
+            };
+            let marker: crate::groundhog::LineageMarker = serde_json::from_value(envelope.payload)
+                .with_context(|| format!("undecodable lineage marker under {current}"))?;
+            if chain.contains(&marker.predecessor_source) {
+                bail!("lineage cycle at {}", marker.predecessor_source);
+            }
+            chain.push(marker.predecessor_source.clone());
+            current = marker.predecessor_source;
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// Sources reads traverse, resolving the identity on first use.
+    async fn read_sources(&self) -> Result<Vec<String>> {
+        let mut identity = self.identity.lock().await;
+        Ok(self.resolved(&mut identity).await?.read_sources.clone())
+    }
+
+    /// Snapshot-then-live conversation events. Predecessor identities are
+    /// immutable, so bounded catch-up reads them once; the current identity is
+    /// held open through Groundhog replay and receives commits from any exo
+    /// process using the same source.
+    async fn watch(
+        &self,
+        conversation_id: ConversationId,
+        after_exclusive: Bound<EventId>,
+    ) -> Result<EventStream> {
+        let (source, predecessors) = {
+            let mut identity = self.identity.lock().await;
+            let resolved = self.resolved(&mut identity).await?;
+            let predecessor_count = resolved.read_sources.len().saturating_sub(1);
+            (
+                resolved.source.clone(),
+                resolved.read_sources[..predecessor_count].to_vec(),
+            )
+        };
+        let stream_name = conversation_id.to_string();
+        let unbounded = matches!(after_exclusive, Bound::Unbounded);
+
+        let mut existing = Vec::new();
+        if !unbounded {
+            for predecessor in predecessors {
+                for envelope in self
+                    .client
+                    .replay_all(&crate::groundhog::ReplayQuery {
+                        source: Some(predecessor),
+                        stream: Some(stream_name.clone()),
+                        ..Default::default()
+                    })
+                    .await?
+                {
+                    let event = decode_groundhog_exo_event(envelope, conversation_id)?;
+                    if matches_bound(event.id, &after_exclusive) {
+                        existing.push(event);
+                    }
+                }
+            }
+            existing.sort_by_key(|event| event.id);
+        }
+
+        // Unbounded means live-only. Capture the current durable stream
+        // frontier before opening follow; a commit racing with this query is
+        // returned in the follow connection's initial snapshot and must be
+        // delivered. Bounded watches start at the beginning of the current
+        // identity and filter by the producer event id.
+        let after = if unbounded {
+            self.client
+                .streams(Some(&source))
+                .await?
+                .into_iter()
+                .find(|info| info.stream == stream_name)
+                .map(|info| info.frontier_event_id)
+        } else {
+            None
+        };
+        let followed = self
+            .client
+            .follow(&crate::groundhog::ReplayQuery {
+                source: Some(source),
+                stream: Some(stream_name),
+                after,
+                ..Default::default()
+            })
+            .await?;
+        let bound = after_exclusive;
+        let live = followed.filter_map(move |result| {
+            let bound = bound;
+            async move {
+                match result {
+                    Ok(followed) => {
+                        match decode_groundhog_exo_event(followed.event, conversation_id) {
+                            Ok(event) if unbounded || matches_bound(event.id, &bound) => {
+                                Some(Ok(event))
+                            }
+                            Ok(_) => None,
+                            Err(error) => Some(Err(error)),
+                        }
+                    }
+                    Err(error) => Some(Err(anyhow::Error::new(error))),
+                }
+            }
+        });
+        let existing = stream::iter(existing.into_iter().map(Ok));
+        Ok(Box::pin(existing.chain(live)))
+    }
+
+    async fn append(&self, conversation_id: ConversationId, events: &[Event]) -> Result<()> {
+        let stream = conversation_id.to_string();
+        let mut identity = self.identity.lock().await;
+        let resolved = self.resolved(&mut identity).await?;
+        let source = resolved.source.clone();
+        let map = &mut resolved.frontiers;
+        let mut expected = map.get(&conversation_id).cloned();
+        for chunk in events.chunks(GROUNDHOG_APPEND_CHUNK) {
+            let batch = crate::groundhog::IngestBatch {
+                batch_id: chunk[0].id.to_string(),
+                source: source.clone(),
+                events: chunk
+                    .iter()
+                    .map(|event| {
+                        Ok(crate::groundhog::IngestEvent {
+                            stream: stream.clone(),
+                            record_key: event.id.to_string(),
+                            kind: event.data.kind().as_str().to_owned(),
+                            occurred_at: Some(event.created_at),
+                            payload: serde_json::to_value(event)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                stream_precondition: Some(crate::groundhog::StreamPrecondition {
+                    stream: stream.clone(),
+                    expected_frontier: expected.clone(),
+                }),
+            };
+            match self.client.append(batch).await {
+                Ok(receipt) => {
+                    map.insert(conversation_id, receipt.last_event_id.clone());
+                    expected = Some(receipt.last_event_id);
+                }
+                Err(crate::groundhog::GroundhogError::FrontierConflict {
+                    actual_frontier, ..
+                }) => {
+                    match actual_frontier.clone() {
+                        Some(actual) => map.insert(conversation_id, actual),
+                        None => map.remove(&conversation_id),
+                    };
+                    bail!(
+                        "groundhog stream {stream} was appended to by another writer \
+                         (expected frontier {expected:?}, actual {actual_frontier:?})"
+                    );
+                }
+                Err(retired @ crate::groundhog::GroundhogError::SourceRetired { .. }) => {
+                    bail!(
+                        "this harness identity was retired by a successor kernel: \
+                         {retired}; its history is readable, but only the current \
+                         kernel identity may append"
+                    );
+                }
+                Err(error) => return Err(anyhow::Error::new(error)),
+            }
+        }
+        Ok(())
+    }
+
+    async fn load_all(&self, conversation_id: ConversationId) -> Result<Vec<Event>> {
+        let mut events = Vec::new();
+        for source in self.read_sources().await? {
+            let replayed = self
+                .client
+                .replay_all(&crate::groundhog::ReplayQuery {
+                    source: Some(source),
+                    stream: Some(conversation_id.to_string()),
+                    ..Default::default()
+                })
+                .await?;
+            for envelope in replayed {
+                events.push(decode_groundhog_exo_event(envelope, conversation_id)?);
+            }
+        }
+        events.sort_by_key(|event| event.id);
+        Ok(events)
+    }
+
+    async fn get(&self, conversation_id: ConversationId, id: EventId) -> Result<Option<Event>> {
+        for source in self.read_sources().await? {
+            let replayed = self
+                .client
+                .replay_all(&crate::groundhog::ReplayQuery {
+                    source: Some(source),
+                    stream: Some(conversation_id.to_string()),
+                    record_key: Some(id.to_string()),
+                    ..Default::default()
+                })
+                .await?;
+            if let Some(envelope) = replayed.into_iter().next() {
+                return Ok(Some(serde_json::from_value::<Event>(envelope.payload)?));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn decode_groundhog_exo_event(
+    envelope: crate::groundhog::GroundhogEvent,
+    conversation_id: ConversationId,
+) -> Result<Event> {
+    let event_id = envelope.event_id;
+    let event = serde_json::from_value::<Event>(envelope.payload).with_context(|| {
+        format!(
+            "groundhog event {event_id} in stream {conversation_id} does not decode as an exo event"
+        )
+    })?;
+    ensure!(
+        event.conversation_id == conversation_id,
+        "groundhog event {event_id} payload names conversation {}, expected {conversation_id}",
+        event.conversation_id
+    );
+    Ok(event)
+}
+
+/// Full SHA-256 of the kernel config bytes, encoded as lowercase hex.
+fn kernel_hash_suffix(bytes: &[u8]) -> String {
+    use sha2::Digest;
+
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn kernel_bound_source(configured_source: &str, kernel_config: &[u8]) -> Result<String> {
+    let source = format!("{configured_source}.k{}", kernel_hash_suffix(kernel_config));
+    ensure!(
+        source.len() <= GROUNDHOG_SOURCE_MAX_BYTES,
+        "kernel-bound Groundhog source is {} bytes, exceeding the {}-byte limit; \
+         configured source must be at most {} bytes",
+        source.len(),
+        GROUNDHOG_SOURCE_MAX_BYTES,
+        GROUNDHOG_SOURCE_MAX_BYTES - ".k".len() - KERNEL_HASH_SUFFIX_BYTES
+    );
+    Ok(source)
+}
+
+/// Whether a source-name suffix has the shape `kernel_hash_suffix` produces.
+fn is_kernel_hash(suffix: &str) -> bool {
+    suffix.len() == KERNEL_HASH_SUFFIX_BYTES
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 async fn load_artifact_versions(
@@ -4078,4 +4686,51 @@ fn build_secret_cipher(
         SecretBackendChoice::Static(key) => Arc::new(StaticSecretKeyProvider::new(key)),
     };
     Ok(SecretCipher::new(provider))
+}
+
+#[cfg(test)]
+mod groundhog_identity_tests {
+    use super::{
+        GROUNDHOG_SOURCE_MAX_BYTES, is_kernel_hash, kernel_bound_source, kernel_hash_suffix,
+    };
+
+    #[test]
+    fn kernel_hash_suffix_is_full_sha256() {
+        let suffix = kernel_hash_suffix(b"abc");
+
+        assert_eq!(
+            suffix,
+            "ba7816bf8f01cfea414140de5dae2223\
+             b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(is_kernel_hash(&suffix));
+    }
+
+    #[test]
+    fn kernel_hash_shape_rejects_truncated_and_non_lowercase_digests() {
+        assert!(!is_kernel_hash("ba7816bf8f01"));
+        assert!(!is_kernel_hash(
+            "BA7816BF8F01CFEA414140DE5DAE2223\
+             B00361A396177A9CB410FF61F20015AD"
+        ));
+        assert!(!is_kernel_hash(
+            "za7816bf8f01cfea414140de5dae2223\
+             b00361a396177a9cb410ff61f20015ad"
+        ));
+    }
+
+    #[test]
+    fn kernel_bound_source_enforces_groundhog_source_limit() {
+        let maximum_prefix = "x".repeat(62);
+        let source = kernel_bound_source(&maximum_prefix, b"kernel").unwrap();
+        assert_eq!(source.len(), GROUNDHOG_SOURCE_MAX_BYTES);
+
+        let oversized_prefix = "x".repeat(63);
+        let error = kernel_bound_source(&oversized_prefix, b"kernel").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "kernel-bound Groundhog source is 129 bytes, exceeding the 128-byte limit; \
+             configured source must be at most 62 bytes"
+        );
+    }
 }
