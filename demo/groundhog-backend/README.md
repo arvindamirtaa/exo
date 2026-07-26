@@ -23,17 +23,19 @@ policy outside that current scope.
 
 ## Prerequisites
 
-- Bash, Git, Rust/Cargo, curl, Python 3, and standard Unix utilities.
-- A clean Groundhog checkout at the pinned revision in
-  [`groundhog-revision.txt`](./groundhog-revision.txt). The script verifies the
-  checkout revision and builds its `groundhog` binary with `--locked`.
+- Bash, Rust/Cargo, curl, Python 3, and standard Unix utilities.
+- The published Groundhog version in
+  [`groundhog-version.txt`](./groundhog-version.txt). Download the matching
+  archive and checksum from the public
+  [Groundhog releases](https://github.com/GroundSystems/groundhog-releases/releases/tag/v0.1.1),
+  verify the checksum, extract it, and install or retain the `groundhog` binary.
+  The script verifies the binary version before running.
 - This exo checkout. The script builds the Rust demo driver.
 
 Run it from the exo repository root:
 
 ```sh
-git -C /path/to/groundhog checkout "$(cat demo/groundhog-backend/groundhog-revision.txt)"
-GROUNDHOG_ROOT=/path/to/groundhog ./demo/groundhog-backend/demo.sh
+GROUNDHOG_BIN=/path/to/groundhog ./demo/groundhog-backend/demo.sh
 ```
 
 By default, the script creates a new short path under `/tmp` and leaves the data

@@ -8,28 +8,30 @@ set -euo pipefail
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 EXO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
-IFS= read -r REQUIRED_GROUNDHOG_REVISION \
-  <"$SCRIPT_DIR/groundhog-revision.txt"
+IFS= read -r REQUIRED_GROUNDHOG_VERSION \
+  <"$SCRIPT_DIR/groundhog-version.txt"
 STARTUP_TIMEOUT_SECONDS="${STARTUP_TIMEOUT_SECONDS:-10}"
-GROUNDHOG_ROOT="${GROUNDHOG_ROOT:-}"
+GROUNDHOG_BIN="${GROUNDHOG_BIN:-groundhog}"
 
-if [ "${#REQUIRED_GROUNDHOG_REVISION}" -ne 40 ]; then
-  echo "groundhog-revision.txt must contain one full Git commit hash" >&2
+if [ -z "$REQUIRED_GROUNDHOG_VERSION" ]; then
+  echo "groundhog-version.txt must contain a Groundhog version" >&2
   exit 1
 fi
 
-if [ -z "$GROUNDHOG_ROOT" ]; then
-  printf 'GROUNDHOG_ROOT must name a Groundhog checkout at revision %s\n' \
-    "$REQUIRED_GROUNDHOG_REVISION" >&2
+if ! RESOLVED_GROUNDHOG_BIN="$(command -v "$GROUNDHOG_BIN")"; then
+  echo "GROUNDHOG_BIN does not identify an executable: $GROUNDHOG_BIN" >&2
   exit 1
 fi
+GROUNDHOG_BIN="$RESOLVED_GROUNDHOG_BIN"
 
-if [ ! -d "$GROUNDHOG_ROOT" ]; then
-  echo "GROUNDHOG_ROOT is not a directory: $GROUNDHOG_ROOT" >&2
+GROUNDHOG_VERSION_OUTPUT="$("$GROUNDHOG_BIN" --version)"
+ACTUAL_GROUNDHOG_VERSION="${GROUNDHOG_VERSION_OUTPUT#groundhog }"
+ACTUAL_GROUNDHOG_VERSION="${ACTUAL_GROUNDHOG_VERSION%%+*}"
+if [ "$ACTUAL_GROUNDHOG_VERSION" != "$REQUIRED_GROUNDHOG_VERSION" ]; then
+  printf 'Groundhog version mismatch:\n  required: %s\n  actual:   %s\n' \
+    "$REQUIRED_GROUNDHOG_VERSION" "$GROUNDHOG_VERSION_OUTPUT" >&2
   exit 1
 fi
-GROUNDHOG_ROOT="$(cd -- "$GROUNDHOG_ROOT" && pwd)"
-GROUNDHOG_BIN="$GROUNDHOG_ROOT/target/debug/groundhog"
 
 case "$STARTUP_TIMEOUT_SECONDS" in
   ''|*[!0-9]*|0)
@@ -37,21 +39,6 @@ case "$STARTUP_TIMEOUT_SECONDS" in
     exit 1
     ;;
 esac
-
-if ! ACTUAL_GROUNDHOG_REVISION="$(git -C "$GROUNDHOG_ROOT" rev-parse HEAD 2>/dev/null)"; then
-  echo "GROUNDHOG_ROOT is not a readable Git checkout: $GROUNDHOG_ROOT" >&2
-  exit 1
-fi
-if [ "$ACTUAL_GROUNDHOG_REVISION" != "$REQUIRED_GROUNDHOG_REVISION" ]; then
-  printf 'Groundhog revision mismatch:\n  required: %s\n  actual:   %s\n' \
-    "$REQUIRED_GROUNDHOG_REVISION" "$ACTUAL_GROUNDHOG_REVISION" >&2
-  exit 1
-fi
-if ! git -C "$GROUNDHOG_ROOT" diff --quiet -- || \
-   ! git -C "$GROUNDHOG_ROOT" diff --cached --quiet --; then
-  echo "Groundhog checkout has tracked modifications; use a clean checkout" >&2
-  exit 1
-fi
 
 # A new directory prevents deletion or reuse of unrelated data. /tmp also keeps
 # the Unix-domain socket path below macOS's short path limit.
@@ -150,15 +137,15 @@ rewrite() {
 
 trap stop_engine EXIT
 
-for command in cargo curl find git grep mktemp python3 sed tail; do
+for command in cargo curl find grep mktemp python3 sed tail; do
   command -v "$command" >/dev/null || {
     echo "required command is unavailable: $command" >&2
     exit 1
   }
 done
 
-banner "build the pinned Groundhog revision and exo demo driver"
-(cd -- "$GROUNDHOG_ROOT" && run cargo build --quiet --locked --bin groundhog)
+banner "use Groundhog $REQUIRED_GROUNDHOG_VERSION and build the exo demo driver"
+run "$GROUNDHOG_BIN" --version
 (cd -- "$EXO_ROOT" && run cargo build --quiet --example groundhog_demo --features basic-backend)
 
 mkdir "$ENGINE_DIR"
